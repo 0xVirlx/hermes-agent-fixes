@@ -1,0 +1,129 @@
+diff --git a/agent/turn_preflight.py b/agent/turn_preflight.py
+index 4c5721290c1..5d414df1735 100644
+--- a/agent/turn_preflight.py
++++ b/agent/turn_preflight.py
+@@ -166,6 +166,23 @@ def run_preflight_compression(
+             v._compression_timeout_exhausted = True
+             v._turn_exit_reason = "context_compression_timeout"
+             return _done("break")
++        if v.messages is _pre_api_input and compression_skipped_due_to_lock(agent):
++            from agent.conversation_compression import request_exceeds_model_window
++            if request_exceeds_model_window(agent, request_pressure_tokens) is True:
++                # Lock-busy (a maintenance pass holds the session lock) with a request already
++                # above the model window: sending it unchanged guarantees a provider overflow
++                # (HTTP 400). Defer with a recoverable stop instead — deliberately NOT the
++                # exhausted path, so a merely-busy session is never treated as incompressible
++                # (#97488). The lock releases when the running pass commits; a retry then fits.
++                v.api_call_count = _refund_api_call(agent, v.api_call_count)
++                v.final_response = (
++                    "Context compression is busy finishing another pass and this request is "
++                    "above the model's context window, so it was not sent. Wait a few seconds "
++                    "and retry, or run /compress and wait for it to finish."
++                )
++                v.failed = True
++                v._turn_exit_reason = "context_compression_lock_busy_overflow"
++                return _done("break")
+         if _send_uncompressed or (v.messages is _pre_api_input and (
+             compression_skipped_due_to_lock(agent) or compression_blocked_transiently(agent)
+         )):
+diff --git a/tests/agent/test_preflight_lock_busy_overflow.py b/tests/agent/test_preflight_lock_busy_overflow.py
+new file mode 100644
+index 00000000000..d713ff21e27
+--- /dev/null
++++ b/tests/agent/test_preflight_lock_busy_overflow.py
+@@ -0,0 +1,95 @@
++"""Pre-API lock-busy compression must not send an over-window request."""
++
++from __future__ import annotations
++
++from types import SimpleNamespace
++
++
++def _make_gate_agent(context_length, lock_skipped=True):
++    compressor = SimpleNamespace(
++        protect_first_n=0,
++        protect_last_n=0,
++        threshold_tokens=1,
++        context_length=context_length,
++        last_prompt_tokens=0,
++        should_compress=lambda _tokens=None: True,
++        should_compress_info=lambda _tokens=None: (True, None),
++        should_defer_preflight_to_real_usage=lambda _tokens: False,
++        get_active_compression_failure_cooldown=lambda: None,
++    )
++
++    agent = SimpleNamespace(
++        context_compressor=compressor,
++        compression_enabled=True,
++        model="m",
++        provider="openrouter",
++        base_url="https://openrouter.ai/api/v1",
++        _compression_feasibility_checked=True,
++        _emit_status=lambda _msg: None,
++        iteration_budget=SimpleNamespace(refund=lambda: None),
++        _compression_skipped_due_to_lock=None,
++    )
++
++    if lock_skipped:
++        def _compress(messages, _system_message, **_kwargs):
++            agent._compression_skipped_due_to_lock = "pid=1:tid=2:agent=aa:nonce=bb"
++            return messages, "sys"
++    else:
++        def _compress(messages, _system_message, **_kwargs):
++            return messages, "sys"
++
++    agent._compress_context = _compress
++    return agent
++
++
++def _run_gate(agent, request_tokens):
++    from agent.turn_preflight import PreflightGateVerdict, run_preflight_compression
++
++    messages = [
++        {"role": "user", "content": "old"},
++        {"role": "user", "content": "ask"},
++    ]
++    verdict = PreflightGateVerdict(
++        action="fallthrough",
++        pending_moa_prepared_request=None,
++        messages=messages,
++        active_system_prompt="sys",
++        conversation_history=None,
++        api_call_count=1,
++        compression_attempts=0,
++        final_response=None,
++        failed=False,
++        _turn_exit_reason=None,
++        _compression_timeout_exhausted=False,
++        _preflight_compression_blocked=False,
++        _provider_overflow_recovery_pending=False,
++        _last_preflight_pressure=None,
++    )
++    return run_preflight_compression(
++        agent, verdict, compressor=agent.context_compressor,
++        request_pressure_tokens=request_tokens,
++        provider_overflow_preflight=False,
++        defer_preflight=lambda _tokens: False,
++        moa_prepared_request=None,
++        system_message="sys",
++        user_message="ask",
++        max_compression_attempts=3,
++        effective_task_id="task",
++    )
++
++
++def test_lock_busy_over_window_stops_turn_without_provider_call():
++    agent = _make_gate_agent(context_length=1_000)
++    result = _run_gate(agent, 1_500)
++    assert result.action == "break"
++    assert result.failed is True
++    assert result._turn_exit_reason == "context_compression_lock_busy_overflow"
++    assert "not sent" in result.final_response
++    assert result.api_call_count == 0
++
++
++def test_lock_busy_fitting_request_falls_through():
++    agent = _make_gate_agent(context_length=2_000)
++    result = _run_gate(agent, 1_500)
++    assert result.action == "fallthrough"
++    assert result.failed is False
